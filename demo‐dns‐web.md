@@ -308,3 +308,282 @@ curl -H "Host: blog.l1-6.tonyephec.cloud" http://localhost
 # Voir les logs Nginx
 docker logs -f web
 ```
+
+# Sécurisation du service web, woodytoys
+
+## 1. Recopier l'environnement de travail
+
+```
+mkdir -p ~/secure
+cd ~/secure
+
+cp -r ~/woodytoys/* ./
+```
+
+## 2. Sécuriser les données
+
+Créer 2 réseaux Docker pour isoler la base de données
+
+```
+cat > docker-compose.yaml << 'EOF'
+services:
+  web:
+    container_name: web
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./html:/var/www/html
+      - ./config/nginx.conf:/etc/nginx/nginx.conf
+      - letsencrypt:/etc/letsencrypt
+    depends_on:
+      - php
+    restart: unless-stopped
+    networks:
+      - dmz
+
+  php:
+    container_name: php
+    build:
+      context: ./php
+      dockerfile: Dockerfile
+    volumes:
+      - ./html/www:/var/www/html/www
+    restart: unless-stopped
+    networks:
+      - dmz
+      - db_net
+    env_file: 
+      - db.env
+
+  db:
+    container_name: db
+    image: mariadb:11.1
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./woodytoys.sql:/docker-entrypoint-initdb.d/woodytoys.sql
+      - ./db/my-resolve.cnf:/etc/mysql/conf.d/my-resolve.cnf
+    env_file:
+      - db/root.env
+      - db.env
+    restart: unless-stopped
+    networks:
+      - db_net
+
+networks:
+  dmz:
+    driver: bridge
+  db_net:
+    driver: bridge
+
+volumes:
+  db-data:
+  letsencrypt:
+EOF
+```
+
+> Création d'un utilisateur avec privilèges limités pour l'accès à la DB
+
+```
+cat > db/root.env << 'EOF'
+MARIADB_ROOT_PASSWORD=MySecureRootPassword123
+EOF
+
+cat > db.env << 'EOF'
+MARIADB_HOST=db
+MARIADB_DATABASE=woodytoys
+MARIADB_USER=user
+MARIADB_PASSWORD=securepwd123
+EOF
+
+cat > woodytoys.sql << 'EOF'
+USE woodytoys;
+
+CREATE TABLE products (
+  id mediumint(8) unsigned NOT NULL auto_increment,
+  product_name varchar(255) default NULL,
+  product_price varchar(255) default NULL,
+  PRIMARY KEY (id)
+) AUTO_INCREMENT=1;
+
+INSERT INTO products (product_name,product_price) VALUES 
+  ("Set de 100 cubes multicolores","50"),
+  ("Yoyo","10"),
+  ("Circuit de billes","75"),
+  ("Arc à flèches","20"),
+  ("Maison de poupées","150");
+
+-- Création d'un utilisateur avec privilèges limités
+CREATE USER 'user'@'php' IDENTIFIED BY 'ecurepwd123';
+GRANT SELECT ON `woodytoys`.* TO 'user'@'php';
+FLUSH PRIVILEGES;
+EOF
+```
+
+
+***
+Mise à jour du script PHP pour utiliser l'utilisateur non-privilégié
+
+```
+mkdir -p html/www
+cat > html/www/products.php << 'EOF'
+<html>
+<style>
+      table,
+      th,
+      td {
+        padding: 10px;
+        border: 1px solid black;
+        border-collapse: collapse;
+      }
+</style>
+
+<head>
+<title>Catalogue WoodyToys</title>
+</head>
+
+<body>
+<h1>Catalogue WoodyToys</h1>
+
+<?php
+$dbname = getenv('MARIADB_DATABASE');
+$dbuser = getenv('MARIADB_USER');
+$dbpass = getenv('MARIADB_PASSWORD');
+$dbhost = getenv('MARIADB_HOST');
+$connect = mysqli_connect($dbhost, $dbuser, $dbpass) or die("Unable to connect to '$dbhost'");
+mysqli_select_db($connect,$dbname) or die("Could not open the database '$dbname'");
+$result = mysqli_query($connect,"SELECT id, product_name, product_price FROM products");
+?>
+
+<table>
+<tr>
+    <th>Numéro de produit</th>
+    <th>Descriptif</th> 
+    <th>Prix</th>
+</tr>
+
+<?php
+while ($row = mysqli_fetch_array($result)) {
+    printf("<tr><th>%s</th> <th>%s</th> <th>%s</th></tr>", $row[0], $row[1],$row[2]);
+}
+?>
+
+</table>
+</body>
+</html>
+EOF
+```
+
+## 3. HTTPS
+
+```
+cat > Dockerfile << 'EOF'
+FROM nginx:1.24
+
+# Installation de certbot pour Let's Encrypt
+RUN apt-get update && apt-get install -y certbot python3-certbot-nginx && apt-get clean
+
+COPY config/nginx.conf /etc/nginx/nginx.conf
+EXPOSE 80 443
+EOF
+```
+
+certificat auto-signé pour https
+
+```
+mkdir -p certificate
+
+# Génération d'un certificat auto-signé
+sudo openssl req -nodes -newkey rsa:4096 -keyout certificate/nginx-selfsigned.key -out certificate/nginx-selfsigned.csr -subj "/C=BE/ST=Brabant-Wallon/L=Louvain-la-Neuve/O=WoodyToys/OU=IT/CN=www.l1-6.tonyephec.cloud"
+
+# Auto-signature du certificat
+sudo openssl x509 -signkey certificate/nginx-selfsigned.key -in certificate/nginx-selfsigned.csr -req -days 365 -out certificate/nginx-selfsigned.crt
+
+
+cat > config/nginx.conf << 'EOF'
+events {
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    log_format log_per_virtualhost '[$host] $remote_addr [$time_local] $status '
+                                   '"$request" $body_bytes_sent';
+    access_log /dev/stdout log_per_virtualhost;
+    error_log /dev/stderr;
+
+    server {
+        listen 80;
+        server_name www.l1-6.tonyephec.cloud;
+        return 301 https://$host$request_uri;
+    }
+
+    server {
+        listen 443 ssl;
+        server_name www.l1-6.tonyephec.cloud;
+        index index.html;
+        root /var/www/html/www/;
+        
+        ssl_certificate /etc/ssl/certs/nginx-selfsigned.crt;
+        ssl_certificate_key /etc/ssl/private/nginx-selfsigned.key;
+        
+        location ~ \.php$ {
+            fastcgi_pass php:9000;
+            include fastcgi_params;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name blog.l1-6.tonyephec.cloud;
+        index index.html;
+        root /var/www/html/blog/;
+    }
+}
+EOF
+```
+
+construction et lancement des containers
+
+```
+docker compose down
+docker compose build
+docker compose up -d
+```
+## 3.1 certificat Let's Encrypt
+
+```
+sudo docker run --rm -it \
+  -v /etc/letsencrypt:/etc/letsencrypt \
+  certbot/certbot certonly --manual --preferred-challenges dns \
+  --email admin@l1-6.tonyephec.cloud --agree-tos \
+  -d l1-6.tonyephec.cloud -d *.l1-6.tonyephec.cloud
+
+# pendant le process ils demanderont d'ajouter ca dans la zone
+_acme-challenge IN TXT "cyo4Bbxz0muHs2WE01ew5LUKge4fbcg8j53MMBRgn_I"
+_acme-challenge IN TXT "_9W1oXMtidngQHeplNMfv50mcC9l9FxHqplJcibfU1o"
+
+```
+
+on reçoie ça : 
+```
+Successfully received certificate.
+Certificate is saved at: /etc/letsencrypt/live/l1-6.tonyephec.cloud/fullchain.pem
+Key is saved at:         /etc/letsencrypt/live/l1-6.tonyephec.cloud/privkey.pem
+```
+qu'on rajoute dans le nginx.conf
+et pour vérifier : 
+
+```
+# Redémarrage du service web pour appliquer la nouvelle configuration
+docker compose exec web nginx -t
+docker compose restart web
+
+curl -vkI https://www.l1-6.tonyephec.cloud
+curl -vkI https://blog.l1-6.tonyephec.cloud
+```
