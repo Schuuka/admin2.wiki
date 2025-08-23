@@ -207,3 +207,104 @@ Résultat:
 ```bash
 l1-6.tonyephec.cloud. IN DS 22999 13 2 E834D9367436128951FA410D30025FD4DD3CB8967544B6FBD3722F482C986F9A
 ```
+
+# TP5-6
+
+# Service web public WoodyToys
+
+## 1. Structure de travail
+```bash
+mkdir -p ~/woodytoys/{html/{www,blog},config}
+cd ~/woodytoys
+```
+
+## 2. Pages statiques
+
+```
+cat > ~/woodytoys/html/www/index.html << 'EOF'
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WoodyToys</title>
+</head>
+<body>
+  <h1>Bienvenue sur le site de WoodyToys</h1>
+  <p>Groupe L1-6</p>
+</body>
+</html>
+EOF
+
+cat > ~/woodytoys/html/blog/index.html << 'EOF'
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Blog WoodyToys</title>
+</head>
+<body>
+  <h1>Blog de WoodyToys</h1>
+  <p>Groupe L1-6</p>
+</body>
+</html>
+EOF
+```
+
+## 3. Configuration Nginx
+
+```cat > ~/woodytoys/config/nginx.conf << 'EOF'
+events {}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+
+  log_format vhost '[$host] $remote_addr [$time_local] $status "$request" $body_bytes_sent';
+  access_log /dev/stdout vhost;
+  error_log /dev/stderr;
+
+  server {
+    listen 80;
+    server_name www.l1-6.tonyephec.cloud;
+    root /var/www/html/www;
+    index index.html;
+  }
+
+  server {
+    listen 80;
+    server_name blog.l1-6.tonyephec.cloud;
+    root /var/www/html/blog;
+    index index.html;
+  }
+}
+EOF
+```
+
+## 4. Dockerfile et lancement
+
+```cat > ~/woodytoys/Dockerfile << 'EOF'
+FROM nginx:latest
+COPY config/nginx.conf /etc/nginx/nginx.conf
+EXPOSE 80
+EOF
+
+docker build -t woody-web .
+docker run -d --name web -p 80:80 \
+  -v $(pwd)/html:/var/www/html \
+  woody-web
+```
+
+## 5. Vérifications
+
+```# Vérifier que DNS renvoie bien l’IP du VPS
+dig www.l1-6.tonyephec.cloud @1.1.1.1
+
+# Vérifier les réponses locales
+curl -H "Host: www.l1-6.tonyephec.cloud" http://localhost
+curl -H "Host: blog.l1-6.tonyephec.cloud" http://localhost
+
+# Voir les logs Nginx
+docker logs -f web
+```
