@@ -3,3 +3,205 @@
 [Lien de la vidéo](https://youtu.be/soRQMqpiJE8)
 
 ## Wiki des tps : 
+
+## 1. Initialisation de l'environnement
+
+```bash
+mkdir -p ~/dns/{config,zone}
+cd ~/dns
+```
+
+## 2. Installation et configuration de Bind9
+
+
+> ```bash
+> sudo netstat -tulnp | grep :53
+> sudo systemctl stop systemd-resolved
+> sudo systemctl disable systemd-resolved
+> ```
+
+
+Créez le fichier de zone:
+
+```bash
+# Création du fichier de zone
+cat > ~/dns/zone/l1-6.zone << 'EOF'
+; Zone file for l1-6.tonyephec.cloud
+$TTL 86400      ; 1 day
+@       IN      SOA     ns.l1-6.tonyephec.cloud. admin.l1-6.tonyephec.cloud. (
+                        2025022801      ; serial (YYYYMMDDNN)
+                        21600           ; refresh (6 hours)
+                        3600            ; retry (1 hour)
+                        604800          ; expire (1 week)
+                        86400           ; minimum TTL (1 day)
+                        )
+; Serveurs de noms
+@       IN      NS      ns.l1-6.tonyephec.cloud.
+
+; Enregistrements A
+@       IN      A       51.75.141.167    ; Adresse IP du domaine racine
+ns      IN      A       51.75.141.167    ; Serveur DNS
+www     IN      A       51.75.141.167    ; Site web
+
+EOF
+```
+
+### 2.1 Validation de la configuration
+
+```bash
+# Lancement du container avec les fichiers montés
+docker run -d --name=dns \
+  -p 53:53/udp -p 53:53/tcp \
+  --mount type=bind,source=$(pwd)/config/named.conf,target=/etc/bind/named.conf \
+  --mount type=bind,source=$(pwd)/zone/l1-6.zone,target=/etc/bind/l1-6.zone \
+  internetsystemsconsortium/bind9:9.18
+
+# Vérification de la syntaxe et du contenu
+docker exec dns named-checkconf /etc/bind/named.conf
+docker exec dns named-checkzone l1-6.tonyephec.cloud /etc/bind/l1-6.zone
+
+# Vérification du fonctionnement
+dig @localhost ns.l1-6.tonyephec.cloud
+dig @localhost www.l1-6.tonyephec.cloud
+```
+
+### 2.2 Création de l'image personnalisée
+
+```bash
+# Création du Dockerfile
+cat > ~/dns/Dockerfile << 'EOF'
+FROM internetsystemsconsortium/bind9:9.18
+
+COPY config/named.conf /etc/bind/named.conf
+COPY zone/l1-6.zone    /etc/bind/l1-6.zone
+
+RUN chown -R bind:bind /etc/bind/
+
+EXPOSE 53/udp 53/tcp
+
+ENTRYPOINT ["/usr/sbin/named"]
+CMD ["-g", "-c", "/etc/bind/named.conf", "-u", "bind"]
+EOF
+```
+
+```bash
+# Construction et déploiement
+docker build -t dns-woodytoys .
+docker stop dns && docker rm dns
+docker run -d --name=dns -p 53:53/udp -p 53:53/tcp --restart=unless-stopped dns-woodytoys
+```
+
+### 2.3 Configuration pour faciliter les mises à jour
+
+```bash
+docker stop dns && docker rm dns
+docker run -d --name=dns \
+  -p 53:53/udp -p 53:53/tcp \
+  --restart=unless-stopped \
+  --mount type=bind,source=$(pwd)/zone/l1-6.zone,target=/etc/bind/l1-6.zone \
+  dns-woodytoys
+```
+
+## 3. Délégation de la zone DNS
+
+### 3.1 Resource Records pour la délégation
+
+Créez un fichier avec les informations de délégation:
+
+```bash
+# Création du fichier de délégation
+cat > ~/dns/delegation_records.txt << 'EOF'
+l1-6    IN    NS    ns.l1-6.tonyephec.cloud.
+ns.l1-6 IN    A     51.75.141.167
+EOF
+```
+à mettre dans la zone DNS de OVH manager
+
+### 3.2 Vérification de la délégation
+
+```bash
+# Vérification que la délégation a été correctement configurée
+dig @ns110.ovh.net l1-6.tonyephec.cloud NS
+
+# Vérification du fonctionnement complet
+ping www.l1-6.tonyephec.cloud
+```
+
+### 3.3 Validation avec Zonemaster
+
+Testez votre domaine sur [Zonemaster](https://www.zonemaster.net/) pour s'assurer qu'il respecte les bonnes pratiques DNS.
+
+Résultats: <https://www.zonemaster.net/fr/result/fc4ffb1f665e000a>
+
+## 4. Sécurisation avec DNSSEC
+
+### 4.1 Activation de DNSSEC
+
+```bash
+# Mise à jour du fichier named.conf pour activer DNSSEC
+cat > ~/dns/config/named.conf << 'EOF'
+options {
+  directory "/var/cache/bind";
+  version "not currently available";
+  allow-query { any; };
+  allow-query-cache { none; };
+  recursion no;
+};
+
+zone "l1-6.tonyephec.cloud." {
+  type master;
+  inline-signing yes;
+  dnssec-policy default;
+  file "/etc/bind/l1-6.zone";
+  allow-transfer {
+    none;
+  };
+};
+EOF
+```
+
+### 4.2 Déploiement de la configuration DNSSEC
+
+```bash
+# Reconstruction de l'image avec DNSSEC
+docker build -t dns-woodytoys:dnssec .
+
+# Création d'un volume pour les données DNSSEC
+docker volume create dns-data
+
+# Déploiement avec persistance des données DNSSEC
+docker stop dns && docker rm dns
+docker run -d --name=dns \
+  -p 53:53/udp -p 53:53/tcp \
+  --restart=unless-stopped \
+  --mount type=bind,source=$(pwd)/zone/l1-6.zone,target=/etc/bind/l1-6.zone \
+  --mount type=volume,source=dns-data,target=/var/cache/bind \
+  dns-woodytoys:dnssec
+```
+
+### 4.3 Vérification des signatures DNSSEC
+
+```bash
+# Vérification des signatures sur les enregistrements
+dig @localhost www.l1-6.tonyephec.cloud +dnssec
+
+# Récupération des clés DNSSEC
+dig @localhost l1-6.tonyephec.cloud DNSKEY
+```
+
+### 4.4 Génération du Record DS
+
+```bash
+# Accéder au container avec /bin/sh
+docker exec -it dns /bin/sh
+
+# Localiser et générer le DS record à partir de la clé KSK
+ls -la /var/cache/bind/K*.key
+dnssec-dsfromkey /var/cache/bind/Kl1-6.tonyephec.cloud.+013+22999.key
+```
+
+Résultat:
+
+```bash
+l1-6.tonyephec.cloud. IN DS 22999 13 2 E834D9367436128951FA410D30025FD4DD3CB8967544B6FBD3722F482C986F9A
+```
