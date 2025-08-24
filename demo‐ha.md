@@ -492,7 +492,7 @@ EOF
 # Déployer la stack avec Redis
 docker stack deploy -c stack_redis.yml woodytoys
 ```
-### 5.3 Mesure des performances avec Redis
+### 4.3 Mesure des performances avec Redis
 
 ```bash
 # Premier appel (cache miss)
