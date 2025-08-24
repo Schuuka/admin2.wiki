@@ -133,3 +133,379 @@ Commande | Description
 
 Avec cette configuration, `swarm.l1-6.tonyephec.cloud` reste accessible même si un node tombe.
 Docker Swarm + DNS round robin assurent une tolérance aux pannes et une haute disponibilité.
+
+
+# TP9 : High Throughput sur WoodyToys
+
+## 1. Préparation de l'environnement
+
+### 1.1 Récupération du code source
+
+```bash
+# Créer un répertoire pour le projet
+mkdir -p ~/high-throughput && cd ~/high-throughput
+
+# Cloner le dépôt GitHub
+git clone https://github.com/xavier-dubruille/woodytoys .
+```
+
+## 2. Adaptation pour Docker Swarm
+
+### 2.1 Création du script de build
+
+```bash
+cd ~/high-throughput
+
+# Créer un script de build personnalisé
+cat > build_push.sh << 'EOF'
+#!/bin/bash
+
+set -e
+
+username="ttranthi"
+version="1.0"
+
+docker build -t $username/woody_api:$version services/api
+docker build -t $username/woody_rp:$version services/reverse-proxy
+docker build -t $username/woody_database:$version services/database
+docker build -t $username/woody_front:$version services/front
+
+docker tag $username/woody_api:$version $username/woody_api:latest
+docker tag $username/woody_rp:$version $username/woody_rp:latest
+docker tag $username/woody_database:$version $username/woody_database:latest
+docker tag $username/woody_front:$version $username/woody_front:latest
+
+docker login
+
+docker push $username/woody_api:$version
+docker push $username/woody_api:latest
+docker push $username/woody_rp:$version
+docker push $username/woody_rp:latest
+docker push $username/woody_database:$version
+docker push $username/woody_database:latest
+docker push $username/woody_front:$version
+docker push $username/woody_front:latest
+EOF
+
+chmod +x build_push.sh
+
+# Exécuter le script
+./build_push.sh
+```
+
+### 2.2 Création du fichier stack.yml
+
+```bash
+cat > stack.yml << 'EOF'
+version: "3.9"
+
+services:
+  db:
+    image: ttranthi/woody_database:latest
+    environment:
+      - MYSQL_DATABASE=woody
+      - MYSQL_ROOT_PASSWORD=pass
+    volumes:
+      - db-data:/var/lib/mysql
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  api:
+    image: ttranthi/woody_api:latest
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      replicas: 3
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  front:
+    image: ttranthi/woody_front:latest
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  reverse:
+    image: ttranthi/woody_rp:latest
+    ports:
+      - "8080:8080"
+    deploy:
+      replicas: 2
+      restart_policy:
+        condition: on-failure
+    depends_on:
+      - front
+      - api
+
+networks:
+  default:
+    driver: overlay
+
+volumes:
+  db-data:
+EOF
+```
+
+## 3. Déploiement sur Swarm
+
+### 3.1 Déploiement de la stack
+
+```bash
+# Sur le nœud manager
+cd ~/high-throughput
+docker stack deploy -c stack.yml woodytoys
+
+# Vérifier le déploiement
+docker stack services woodytoys
+docker stack ps woodytoys
+
+```
+
+### 3.2 Mesure des performances initiales
+
+```bash
+# Mesurer les temps de réponse
+time wget -O - http://swarm.l1-6.tonyephec.cloud:8080 > /dev/null
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/misc/heavy?name=test
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/products/last
+
+# Mesurer le temps de chargement récursif
+time wget -r -np -nH --cut-dirs=1 http://swarm.l1-6.tonyephec.cloud:8080
+```
+<img width="427" height="149" alt="image" src="https://github.com/user-attachments/assets/4a23c48a-9455-4781-bbab-cefdd0551761" />
+(avec replicas)
+
+
+
+## 4. Mise en Cache avec Redis
+
+### 4.1 Modification de l'API pour utiliser Redis
+
+```bash
+# Créer un dossier pour la version avec Redis
+mkdir -p ~/high-throughput/api-redis && cd ~/high-throughput/api-redis
+
+# Copier les fichiers de l'API originale
+cp -r ~/high-throughput/services/api/* .
+
+# Créer le wrapper Redis
+cat > redis_wrapper.py << 'EOF'
+import redis
+import json
+from functools import wraps
+
+redis_client = redis.Redis(host='redis', port=6379, db=0)
+
+def cache_result(ttl=60):
+    """
+    Décorateur pour mettre en cache les résultats d'une fonction
+    """
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            # Générer une clé unique basée sur le nom de la fonction et ses arguments
+            key = f"{f.__name__}:{str(args)}:{str(kwargs)}"
+            
+            # Vérifier si le résultat est en cache
+            cached_value = redis_client.get(key)
+            if cached_value:
+                print(f"Cache hit for {key}")
+                return cached_value.decode('utf-8')
+            
+            # Si non, exécuter la fonction et mettre en cache le résultat
+            print(f"Cache miss for {key}")
+            result = f(*args, **kwargs)
+            redis_client.setex(key, ttl, result)
+            return result
+        return decorated_function
+    return decorator
+EOF
+
+# Modifier le fichier main.py pour utiliser Redis
+cat > main.py << 'EOF'
+import uuid
+from datetime import datetime
+
+from flask import Flask, request
+from flask_cors import CORS
+
+import woody
+from redis_wrapper import cache_result
+import redis
+
+app = Flask('my_api')
+cors = CORS(app)
+
+redis_client = redis.Redis(host='redis', port=6379, db=0)
+
+@app.get('/api/ping')
+def ping():
+    return 'ping'
+
+@app.route('/api/misc/time', methods=['GET'])
+def get_time():
+    return f'misc: {datetime.now()}'
+
+@app.route('/api/misc/heavy', methods=['GET'])
+@cache_result(ttl=30)
+def get_heavy():
+    name = request.args.get('name')
+    r = woody.make_some_heavy_computation(name)
+    return f'{datetime.now()}: {r}'
+
+@app.route('/api/products', methods=['GET'])
+def add_product():
+    product = request.args.get('product')
+    woody.add_product(str(product))
+    redis_client.delete('get_last_product:():{}')
+    return str(product) or "none"
+
+@app.route('/api/products/<int:product_id>', methods=['GET'])
+def get_product(product_id):
+    return "not yet implemented"
+
+@app.route('/api/products/last', methods=['GET'])
+@cache_result(ttl=15)
+def get_last_product():
+    last_product = woody.get_last_product()
+    return f'db: {datetime.now()} - {last_product}'
+
+@app.route('/api/orders/do', methods=['GET'])
+def create_order():
+    product = request.args.get('order')
+    order_id = str(uuid.uuid4())
+    process_order(order_id, product)
+    return f"Your process {order_id} has been created with this product : {product}"
+
+@app.route('/api/orders/', methods=['GET'])
+def get_order():
+    order_id = request.args.get('order_id')
+    status = woody.get_order(order_id)
+    return f'order "{order_id}": {status}'
+
+def process_order(order_id, order):
+    status = woody.make_heavy_validation(order)
+    woody.save_order(order_id, status, order)
+
+if __name__ == "__main__":
+    woody.launch_server(app, host='0.0.0.0', port=5000)
+EOF
+```
+
+### 4.2 Build et déploiement de l'image avec Redis
+
+```bash
+# Construire et pousser l'image
+docker build -t ttranthi/woody_api:redis .
+docker push ttranthi/woody_api:redis
+
+# Créer le fichier stack_redis.yml
+cd ~/high-throughput
+cat > stack_redis.yml << 'EOF'
+version: "3.9"
+
+services:
+  db:
+    image: ttranthi/woody_database:latest
+    environment:
+      - MYSQL_DATABASE=woody
+      - MYSQL_ROOT_PASSWORD=pass
+    volumes:
+      - db-data:/var/lib/mysql
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  redis:
+    image: redis:alpine
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  api:
+    image: ttranthi/woody_api:redis
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      replicas: 5
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  front:
+    image: ttranthi/woody_front:latest
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  reverse:
+    image: ttranthi/woody_rp:latest
+    ports:
+      - "8080:8080"
+    deploy:
+      replicas: 2
+      restart_policy:
+        condition: on-failure
+    depends_on:
+      - front
+      - api
+
+networks:
+  default:
+    driver: overlay
+
+volumes:
+  db-data:
+EOF
+
+# Déployer la stack avec Redis
+docker stack deploy -c stack_redis.yml woodytoys
+```
+### 5.3 Mesure des performances avec Redis
+
+```bash
+# Premier appel (cache miss)
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/misc/heavy?name=test
+
+# Deuxième appel (cache hit)
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/misc/heavy?name=test
+
+# Premier appel à l'API produit (cache miss)
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/products/last
+
+# Deuxième appel à l'API produit (cache hit)
+time curl http://swarm.l1-6.tonyephec.cloud:8080/api/products/last
+```
+<img width="989" height="502" alt="image" src="https://github.com/user-attachments/assets/1f57f9b0-f54b-46a6-82e5-dbcd9bb3bc11" />
+
