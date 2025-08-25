@@ -52,6 +52,12 @@ L’infrastructure repose sur un VPS unique hébergé chez OVH. Elle est organis
 
 ---
 
+Schéma réseau : 
+
+<img width="768" height="432" alt="infra_docker_swarm" src="https://github.com/user-attachments/assets/e37e0c2c-f35f-4978-8ea4-09f4b3b88106" />
+
+
+---
 
 ## 3. Biens à protéger
 
@@ -63,6 +69,23 @@ Reverse Proxy (Nginx) | Point d’entrée unique exposé sur Internet | Élevée
 Cache (Redis) | Optimisation des requêtes répétitives | Moyenne | Dégradation des performances, mais pas d’arrêt total
 DNS primaire (Bind9 + DNSSEC) | Résolution des noms du domaine woodytoys | Élevée | Les services deviennent inaccessibles via leur FQDN
 VPS (hôte) | Support physique et logique de tous les services | Critique | Tous les services deviennent inaccessibles
+
+### 3.1 Analyse des risques
+
+| #  | Menace / Vulnérabilité              | Probabilité | Impact  | Estimation du risque | Contre-mesures mises en place / prévues |
+|----|-------------------------------------|-------------|---------|-----------------------|-----------------------------------------|
+| 1  | Accès SSH non autorisé (brute-force) | Élevée      | Élevé   | Élevé                | Port SSH personnalisé (22021), authentification par clé uniquement, Fail2Ban, firewall (UFW) |
+| 2  | Exploitation de failles système (VPS non patché, services inutiles) | Moyenne     | Élevé   | Élevé                | Mises à jour régulières, durcissement du VPS, désactivation des services inutiles |
+| 3  | Attaques DDoS / saturation réseau   | Moyenne     | Élevé   | Élevé                | Pare-feu (UFW), Fail2Ban, mitigation OVH incluse, possibilité de scaling via Swarm |
+| 4  | Panne matérielle chez l’hébergeur   | Faible      | Élevé   | Modéré               | Sauvegardes régulières (backups locaux / SCP), hébergeur OVH redondant |
+| 5  | Service DNS indisponible / corruption (cache poisoning, spoofing) | Moyenne     | Moyen   | Moyen                | DNSSEC activé, transfert limité, firewall, mise à jour régulière de Bind9 |
+| 6  | Fuite ou interception de données (non chiffrées) | Moyenne     | Élevé   | Élevé                | HTTPS obligatoire (certificat Let’s Encrypt wildcard), TLS 1.3 activé, headers de sécurité |
+| 7  | Injection SQL via le site web / API | Faible      | Élevé   | Modéré               | Utilisation d’un utilisateur DB non privilégié, validation des entrées PHP, séparation réseaux (`secure_db_net`) |
+| 8  | Vulnérabilités applicatives (PHP, Nginx, images Docker) | Moyenne     | Moyen   | Moyen                | Utilisation d’images officielles, mises à jour régulières, scans de vulnérabilités |
+| 9  | Service web indisponible (crash, surcharge applicative) | Moyenne     | Moyen   | Moyen                | Swarm avec plusieurs replicas (API/Front), healthchecks, logs/monitoring |
+| 10 | Vol ou corruption de certificats TLS | Faible      | Élevé   | Modéré               | Certificats stockés dans `/etc/letsencrypt/`, renouvellement automatisé via Certbot, permissions strictes |
+| 11 | Spam / phishing (mail non sécurisé) | Moyenne     | Moyen   | Moyen                | SPF, DKIM et DMARC configurés, SpamAssassin, monitoring mail |
+
 
 ---
 
