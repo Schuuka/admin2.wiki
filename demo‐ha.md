@@ -509,3 +509,135 @@ time curl http://swarm.l1-6.tonyephec.cloud:8080/api/products/last
 ```
 <img width="989" height="502" alt="image" src="https://github.com/user-attachments/assets/1f57f9b0-f54b-46a6-82e5-dbcd9bb3bc11" />
 
+---
+
+## 6. Mise en place d'un CDN
+
+### 6.1 Création d'un compte Gcore et configuration du CDN
+
+Allez sur [https://gcore.com/](https://gcore.com/) et créez une nouvelle ressource : 
+
+<img width="1551" height="394" alt="image" src="https://github.com/user-attachments/assets/9b0cb499-085f-42f7-9568-d8944973be61" />
+
+
+### 6.2 Configuration DNS pour le CDN
+
+```bash
+
+# Modifier le fichier de zone pour ajouter le CNAME
+echo "cdn   IN   CNAME   XXXXX.cdn.gcore.com." >> zone/l1-6.zone
+
+# Incrémenter le serial dans le SOA
+
+# Redémarrer le service DNS
+docker restart dns
+```
+
+### 6.3 Modification du frontend pour utiliser le CDN
+
+```bash
+mkdir -p ~/high-throughput/front-cdn && cd ~/high-throughput/front-cdn
+
+# Copier les fichiers du frontend
+cp -r ~/high-throughput/services/front/* .
+
+# Modifier l'index.html pour utiliser le CDN
+# Changer l'URL de l'image dans index.html pour utiliser le CDN
+# Remplacer /5mo.jpg par https://cdn.l1-6.tonyephec.cloud/5mo.jpg
+
+# Construire et pousser l'image
+docker build -t ttranthi/woody_front:cdn .
+docker push ttranthi/woody_front:cdn
+```
+
+### 6.4 Déploiement de la version avec CDN
+
+```bash
+cd ~/high-throughput
+cat > stack_redis_cdn.yml << 'EOF'
+version: "3.9"
+
+services:
+  db:
+    image: ttranthi/woody_database:latest
+    environment:
+      - MYSQL_DATABASE=woody
+      - MYSQL_ROOT_PASSWORD=pass
+    volumes:
+      - db-data:/var/lib/mysql
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  redis:
+    image: redis:alpine
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  api:
+    image: ttranthi/woody_api:redis
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      replicas: 5
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  front:
+    image: ttranthi/woody_front:cdn
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+
+  reverse:
+    image: ttranthi/woody_rp:latest
+    ports:
+      - "8080:8080"
+    deploy:
+      replicas: 2
+      restart_policy:
+        condition: on-failure
+    depends_on:
+      - front
+      - api
+
+networks:
+  default:
+    driver: overlay
+
+volumes:
+  db-data:
+EOF
+
+# Déployer la stack avec CDN
+docker stack deploy -c stack_redis_cdn.yml woodytoys
+```
+
+### 6.5 Mesure des performances avec CDN
+
+```bash
+# Mesurer le temps de chargement de la page
+time wget -O - http://swarm.l1-6.tonyephec.cloud > /dev/null
+
+# Mesurer le temps de chargement récursif
+time wget -r -np -nH --cut-dirs=1 http://swarm.l1-6.tonyephec.cloud
+```
+
+<img width="1041" height="730" alt="Capture d'écran 2025-08-27 173134" src="https://github.com/user-attachments/assets/c3b74633-1a32-419b-905d-999bd2deb199" />
