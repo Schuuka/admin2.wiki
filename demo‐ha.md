@@ -641,3 +641,14 @@ time wget -r -np -nH --cut-dirs=1 http://swarm.l1-6.tonyephec.cloud
 ```
 
 <img width="1041" height="730" alt="Capture d'écran 2025-08-27 173134" src="https://github.com/user-attachments/assets/c3b74633-1a32-419b-905d-999bd2deb199" />
+
+---
+
+## 7. Résultats
+
+| Configuration | Temps de chargement récursif | API lente | API DB |
+|---------------|----------------------|-----------|--------|
+| Initial       | 16.193 s               | 5.038 s    | 15.170 s |
+| + Replicas    | 16.079 s               | 5.052 s    | 15.155 s |
+| + Redis       | 16.099 s               | 5.043 s (miss) 0.031 S (hit) | 15.132 s (miss) 0.032 s (hit) |
+| + CDN         | 0.015 s               | //    | // |
